@@ -1,0 +1,105 @@
+name: master
+
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  release-access:
+    runs-on: hgdev-build
+    steps:
+      - name: Require an approved revision and platform runner
+        env:
+          APPROVED: ${{ vars.HGCI_RELEASE_SHA == github.sha && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: |
+          test "$APPROVED" = true || { echo 'Platform jobs are disabled for this revision.'; exit 1; }
+  test:
+    needs: release-access
+    if: "${{ vars.HGCI_RELEASE_SHA == github.sha && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
+    runs-on: ${{ 'hgdev-release-ubuntu-latest' }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: birdman
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      # Тесты берут DSN из env вместо самоподнятого docker-постгреса.
+      BIRDMAN_TEST_DSN: postgres://postgres:birdman@localhost:5432/postgres?sslmode=disable
+      # S3-интеграционные тесты (backup/s3) ходят в SeaweedFS, поднятый ниже.
+      BIRDMAN_TEST_S3_ENDPOINT: http://localhost:9000
+      BIRDMAN_TEST_S3_KEY: minioadmin
+      BIRDMAN_TEST_S3_SECRET: minioadmin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: |
+            master/go.sum
+            proto/go.sum
+
+      - name: Start SeaweedFS (S3 integration tests)
+        run: |
+          source infra/ci/s3-image.env
+          docker run -d --rm --name s3 -p 127.0.0.1:9000:8333 \
+            -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
+            "$BIRDMAN_TEST_S3_IMAGE" mini -dir=/data \
+            -webdav=false -admin.ui=false -s3.autoCreateBucket=false -s3.port.iceberg=0 -s3.port.lance=0
+          # Проверяется реальный S3 gateway; ожидание ограничено 30 секундами.
+          for _ in {1..30}; do
+            if curl -sf http://localhost:9000/readyz >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: SeaweedFS S3 did not become healthy on :9000" >&2
+          docker logs --tail 100 s3 >&2
+          exit 1
+
+      - name: Vet & build proto
+        working-directory: proto
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: Vet master
+        working-directory: master
+        run: go vet ./...
+
+      - name: Verify real S3 upload, retention and bucket checks
+        working-directory: master
+        run: go test -race -timeout 2m -v ./internal/backup -run '^(TestSyncS3UploadAndRotation|TestTestS3)$'
+
+      - name: Test master (integration, Postgres 16)
+        working-directory: master
+        # -timeout ЯВНЫЙ, и это не запас «на всякий случай» (tracker #1016).
+        # Дефолт `go test` — 600с на тестовый бинарь ПАКЕТА, и его под этот
+        # репозиторий никто не выбирал. `internal/httpapi` — 150 тестов, 80+ из
+        # них поднимают настоящую базу, всё под `-race` на двухъядерном
+        # раннере: пакет рос весь день (423с → 567с за одну сессию карточек),
+        # на 567с не дотягивал до потолка 6% — и следующий же коммит сорвал
+        # прогон с `panic: test timed out after 10m0s`. Падал при этом тест,
+        # просто активный в момент будильника, — то есть дефолт бил не по
+        # виновнику, а по случайному, и разбор начинался с ложного следа.
+        # 20 минут дают запас на рост, а не «ещё один круг».
+        run: go test -race -timeout 20m ./...
+
+      - name: Build static linux/amd64 binaries
+        working-directory: master
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          go build -trimpath -ldflags '-s -w' -o dist/birdman-master ./cmd/birdman-master
+          go build -trimpath -ldflags '-s -w' -o dist/mmcli ./cmd/mmcli
+          file dist/birdman-master dist/mmcli
